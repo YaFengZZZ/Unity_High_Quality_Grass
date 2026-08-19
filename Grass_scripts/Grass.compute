@@ -1,0 +1,237 @@
+﻿#pragma kernel Main
+struct GrassBlade
+{
+    float3 position;        // 位置
+    float rotAngle;         // 绕Y轴旋转角
+    float hash;             // 随机数
+    float height;           // 高度
+    float width;            // 宽度
+    float tilt;             // 倾斜
+    float bend;             // 弯曲
+    float3 surfaceNorm;     // 表面法线
+    float windForce;        // 风力
+    float sideBend;         // 侧向弯曲
+};
+
+struct ClumpParameters
+{
+    float pullToCentre;         // 拉向簇中心
+    float pointInSameDirection; // 朝向一致性
+    float baseHeight;           // 基础高度
+    float heightRandom;         // 高度随机
+    float baseWidth;            // 基础宽度
+    float widthRandom;          // 宽度随机
+    float baseTilt;             // 基础倾斜度
+    float tiltRandom;           // 倾斜随机
+    float baseBend;             // 基础弯曲度
+    float bendRandom;           // 弯曲随机
+};
+
+StructuredBuffer<ClumpParameters> _ClumpParameters; // 草簇参数表(只读, 由C# SetBuffer传入)
+
+AppendStructuredBuffer<GrassBlade> _GrassBlades;     //建立缓冲区
+
+uint  _Resolution;       // 范围
+float _GrassSpacing;     // 间距
+float _JitterStrength;   // 随机强度
+
+float2 HashFloat2(float2 p) // 伪随机哈希函数
+{
+    float t = dot(p, float2(12.9898, 78.233));
+    float2 q = float2(t, t * 1.61803398875);
+    return frac(sin(q) * 43758.5453);
+}
+
+// 3维随机
+float Rand(float3 vec)
+{
+    return frac(sin(dot(vec.xyz, float3(12.9898, 78.233, 53.539))) * 43758.5453);
+}
+
+// [0,1] → [-1,1]
+float Remap(float t)
+{
+    return (t * 2) - 1;
+}
+
+// 地形参数声明
+Texture2D<float4> _HeightMap;       // 高度图
+Texture2D<float4> _DetailMap;       // 密度图
+SamplerState LinearClampSampler;    // 采样器
+
+float3 _TerrainPosition;            // 地形世界位置
+float _HeightMapScale;              // x大小
+float _HeightMapMultiplier;         // y大小
+
+// 簇分布纹理
+Texture2D<float4> ClumpTex;         // 簇分布图(4.3 读回的)
+SamplerState samplerClumpTex
+{
+    Filter = MIN_MAG_POINT;         // 最近邻, 簇边界清晰
+    AddressU = Clamp;               // 钳制
+    AddressV = Clamp;
+};
+
+float _ClumpScale;                  // 簇缩放
+
+// 视锥剔除声明
+float3 _WSpaceCameraPos;               // 相机位置
+float _DistanceCullStartDist;          // 开始剔除距离
+float _DistanceCullEndDist;            // 结束剔除距离
+float _DistanceCullMinimumGrassAmount; // 最远处草数量
+// 需求数据
+float4x4 _VP_MATRIX;                   // 视图投影矩阵
+float _FrustumCullNearOffset;          // 近裁剪偏移
+float _FrustumCullEdgeOffset;          // 边缘偏移
+
+// 风参数声明
+Texture2D<float4> _LocalWindTex;       // 局部风噪声图
+SamplerState LinearRepeatSampler;      // 重复采样器
+float _LocalWindScale;                 // 风噪声缩放
+float _LocalWindSpeed;                 // 风速
+float _LocalWindStrength;              // 风力强度
+float _LocalWindRotateAmount;          // 风对朝向的旋转
+float _Time;                           // 时间
+
+// 采样函数
+float SampleHeight(float2 normalizedPos)
+{
+    float height = _HeightMap.SampleLevel(LinearClampSampler, normalizedPos, 0).r;
+    return height * _HeightMapMultiplier * 2;
+}
+
+float SampleGrass(float2 normalizedPos)
+{
+    float value = _DetailMap.SampleLevel(LinearClampSampler, normalizedPos, 0).r;
+    return value;
+}
+
+// 获取高度采样函数
+float3 FitTerrainPosition(float3 position)
+{
+    float2 normalizedPos = (position.xz - _TerrainPosition.xz) / _HeightMapScale;
+    return float3(position.x, _TerrainPosition.y + SampleHeight(normalizedPos), position.z);
+}
+
+// 距离剔除函数
+uint DistanceCull(float3 worldPos, float hash)
+{
+    float d = distance(worldPos, _WSpaceCameraPos);
+    if (d > _DistanceCullEndDist)
+    return 0; // 超出End完全剔除，不计入Minimum
+    float distanceSmoothStep = 1 - smoothstep(_DistanceCullStartDist, _DistanceCullEndDist, d);
+    distanceSmoothStep = (distanceSmoothStep * (1 - _DistanceCullMinimumGrassAmount)) + _DistanceCullMinimumGrassAmount;
+    return hash > 1 - distanceSmoothStep ? 1 : 0;
+}
+
+// 视锥剔除函数
+uint FrustumCull(float3 worldPos)
+{
+    float4 clipPos = mul(_VP_MATRIX, float4(worldPos, 1));
+
+    return (clipPos.z > clipPos.w
+        || clipPos.z < 0
+        || clipPos.x < -clipPos.w + _FrustumCullEdgeOffset
+        || clipPos.x > clipPos.w - _FrustumCullEdgeOffset
+        || clipPos.y < -clipPos.w + _FrustumCullNearOffset
+        || clipPos.y > clipPos.w)
+            ? 0 : 1;
+}
+
+[numthreads(8, 8, 1)]
+void Main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _Resolution && id.y < _Resolution)
+    {
+        float3 position = float3(id.x, 0, id.y) * _GrassSpacing;    // 局部坐标
+        float2 hash = HashFloat2(id.xy);                            // 每株草一个随机数
+        float2 jitter = ((hash * 2) - 1) * _JitterStrength;         // 把随机数变成偏移量
+        position.xz += jitter;                                      // 给x,z加偏移
+        
+        // 采样簇分布图
+        float2 clumpUV = position.xz * float2(_ClumpScale, _ClumpScale);
+        float3 clumpData = ClumpTex.SampleLevel(samplerClumpTex, clumpUV, 0).xyz;
+        
+        // 根据采样的簇分布图数据获取簇参数
+        float clumpParamsIndex = clumpData.x;
+        ClumpParameters bladeParameters = _ClumpParameters[int(clumpParamsIndex)];    // 查该簇参数
+        
+        // 根据簇参数拉向簇中心
+        float2 clumpCentre = (clumpData.yz + floor(clumpUV)) / float2(_ClumpScale, _ClumpScale);
+        position.xz = lerp(position.xz, clumpCentre, bladeParameters.pullToCentre);
+        position.xz += _TerrainPosition.xz;
+        
+        // 地形超出剔除
+        float2 normalizedPos = (position.xz - _TerrainPosition.xz) / _HeightMapScale;
+        if (normalizedPos.x < 0 || normalizedPos.x > 1 || normalizedPos.y < 0 || normalizedPos.y > 1)
+            return; 
+        
+        // 地形高度密度采样
+         normalizedPos = (position.xz - _TerrainPosition.xz) / _HeightMapScale;       // 归一化坐标
+        if (SampleGrass(normalizedPos) < 0.5)                                         // 如果密度小于0.5就不生成草
+            return;
+        position.y = _TerrainPosition.y + SampleHeight(normalizedPos);                // 采样高度图，得到y坐标
+        
+        // 声明blade
+        GrassBlade blade;
+        blade.position = position;
+        
+        // 计算旋转角
+        float2 clumpHash = HashFloat2(clumpCentre);
+        float2 sharedClumpFacing = normalize(tan((clumpHash + float2(0.13, 1.111)) * 2 - 1));                   // 簇的朝向
+        float2 bladeFacing = normalize(HashFloat2(id.xy) * 2 - 1);                                              // 单独草叶朝向
+        bladeFacing = normalize(lerp(bladeFacing, sharedClumpFacing, bladeParameters.pointInSameDirection));    // lerp混合 pointInSameDirection越大 朝向约统一
+        float combinedFacingAngle = atan2(bladeFacing.y, bladeFacing.x);                                        // 把2D方向转成绕Y的旋转角
+
+        // 风计算
+        float2 worldUV = position.xz;                                                                           // 草的世界XZ位置
+        float2 localWindUV = worldUV * _LocalWindScale;                                                         // 缩放成噪声UV
+        localWindUV += _Time * float2(1, 0.7) * _LocalWindSpeed;                                                // 时间推进,噪声流动
+
+        float localWind = _LocalWindTex.SampleLevel(LinearRepeatSampler, localWindUV, 0).r;                     // 采样噪声值[0,1]
+
+        float localTheta = ((localWind * 2) - 1) * 3.14159;
+        float2 localWindDir = float2(cos(localTheta), sin(localTheta));                                         // 风力方向向量
+        float2 grassSideVec = normalize(float2(-bladeFacing.y, bladeFacing.x));                                 // 草的侧向向量
+
+        float rotateBladeFromLocalWindAmount = dot(grassSideVec, localWindDir);                                 // 草侧向和风向的影响值
+
+        float localWindRotateAngle = rotateBladeFromLocalWindAmount * (3.14159 / 2) * _LocalWindRotateAmount;   // 风的旋转角度
+        combinedFacingAngle += localWindRotateAngle;                                                            // 基础朝向 + 风力偏转
+        
+        // 存储
+        blade.rotAngle = combinedFacingAngle;
+        
+        //  计算随机属性
+        blade.hash = Rand(id.xyx);
+        blade.height = bladeParameters.baseHeight + Remap(Rand(id.xxy)) * bladeParameters.heightRandom;                     // 高度随机
+        blade.width = bladeParameters.baseWidth + Remap(Rand(id.yxx)) * bladeParameters.widthRandom;                        // 宽度随机
+        blade.tilt = bladeParameters.baseTilt + Remap(Rand(id.xyx * float3(1.12, 3.3, 17.6))) * bladeParameters.tiltRandom; // 垂直高度随机
+        blade.bend = bladeParameters.baseBend + Remap(Rand(id.xyy * float3(12.32, 0.23, 3.39))) * bladeParameters.bendRandom;
+        
+     
+        // 采样邻近点高度差, 让草贴合地形
+        float3 bitangent = float3(1, 0, 0);
+        float3 tangent = float3(0, 0, 1);
+        float3 vertexBitangent = FitTerrainPosition(position + bitangent * 0.01);
+        float3 vertexTangent = FitTerrainPosition(position + tangent * 0.01);
+        float3 newBitangent = (vertexBitangent - position).xyz;
+        float3 newTangent = (vertexTangent - position).xyz;
+        blade.surfaceNorm = normalize(cross(newTangent, newBitangent));
+
+        // 侧向弯曲(草朝相机时加大侧弯)
+        float3 posToCam = normalize(_WSpaceCameraPos - position);
+        float viewAlignment = abs(dot(bladeFacing, normalize(posToCam.xz)));
+        blade.sideBend = smoothstep(0.3, 0, viewAlignment) * 1.5;
+        blade.windForce = localWind * _LocalWindStrength;                           // 风力影响
+        
+        // 视锥与距离剔除
+        uint distanceCull = DistanceCull(position, hash.x);
+        uint frustumCull = FrustumCull(position);
+
+        if (distanceCull == 1 && frustumCull == 1)
+        {
+            _GrassBlades.Append(blade);
+        }
+    }
+}

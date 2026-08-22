@@ -31,8 +31,10 @@ StructuredBuffer<ClumpParameters> _ClumpParameters; // 草簇参数表(只读, �
 
 AppendStructuredBuffer<GrassBlade> _GrassBlades;     //建立缓冲区
 
-uint  _Resolution;       // 范围
+uint _ResolutionX;
+uint _ResolutionY;       // 范围
 float _GrassSpacing;     // 间距
+float _BaseGrassSpacing; // 标准Tile的基础草间距
 float _JitterStrength;   // 随机强度
 
 float2 HashFloat2(float2 p) // 伪随机哈希函数
@@ -57,11 +59,18 @@ float Remap(float t)
 // 地形参数声明
 Texture2D<float4> _HeightMap;       // 高度图
 Texture2D<float4> _DetailMap;       // 密度图
-SamplerState LinearClampSampler;    // 采样器
+SamplerState LinearClampSampler
+{
+    Filter = MIN_MAG_LINEAR;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
 
 float3 _TerrainPosition;            // 地形世界位置
 float _HeightMapScale;              // x大小
 float _HeightMapMultiplier;         // y大小
+
+float3 _TilePosition;               // 当前Tile的起点(6.2新增)
 
 // 簇分布纹理
 Texture2D<float4> ClumpTex;         // 簇分布图(4.3 读回的)
@@ -73,12 +82,16 @@ SamplerState samplerClumpTex
 };
 
 float _ClumpScale;                  // 簇缩放
+float _NumClumpParameters;          // 簇参数数量
 
 // 视锥剔除声明
 float3 _WSpaceCameraPos;               // 相机位置
 float _DistanceCullStartDist;          // 开始剔除距离
 float _DistanceCullEndDist;            // 结束剔除距离
 float _DistanceCullMinimumGrassAmount; // 最远处草数量
+float _DistanceCullHardEndDist;        // 完全剔除的硬截止距离(超过它才剔0)
+int _LODLevel;                         // 0=High LOD, 1=Low LOD
+int _LowLODGridPhase;                  // Low LOD固定子网格的奇偶相位
 // 需求数据
 float4x4 _VP_MATRIX;                   // 视图投影矩阵
 float _FrustumCullNearOffset;          // 近裁剪偏移
@@ -86,7 +99,12 @@ float _FrustumCullEdgeOffset;          // 边缘偏移
 
 // 风参数声明
 Texture2D<float4> _LocalWindTex;       // 局部风噪声图
-SamplerState LinearRepeatSampler;      // 重复采样器
+SamplerState LinearRepeatSampler
+{
+    Filter = MIN_MAG_LINEAR;
+    AddressU = Wrap;
+    AddressV = Wrap;
+};
 float _LocalWindScale;                 // 风噪声缩放
 float _LocalWindSpeed;                 // 风速
 float _LocalWindStrength;              // 风力强度
@@ -113,13 +131,34 @@ float3 FitTerrainPosition(float3 position)
     return float3(position.x, _TerrainPosition.y + SampleHeight(normalizedPos), position.z);
 }
 
-// 距离剔除函数
-uint DistanceCull(float3 worldPos, float hash)
+// 判断当前草叶是否属于Low LOD固定保留的25%子网格
+uint IsLowLODGridBlade(float2 globalGridID)
+{
+    float2 gridPhase = float2((float)_LowLODGridPhase, (float)_LowLODGridPhase);
+    float2 gridParity = abs(fmod(globalGridID - gridPhase, float2(2.0, 2.0)));
+    return (gridParity.x < 0.5 && gridParity.y < 0.5) ? 1 : 0;
+}
+
+// 根据距离和LOD类型逐渐调整草叶数量
+uint DistanceCull(float3 worldPos, float hash, float2 globalGridID)
 {
     float d = distance(worldPos, _WSpaceCameraPos);
-    if (d > _DistanceCullEndDist)
-    return 0; // 超出End完全剔除，不计入Minimum
+    if (d > _DistanceCullHardEndDist)
+        return 0; // 超过硬截止距离完全剔除
+
     float distanceSmoothStep = 1 - smoothstep(_DistanceCullStartDist, _DistanceCullEndDist, d);
+
+    // High LOD远端始终保留与Low LOD完全相同的25%子网格
+    if (_LODLevel == 0)
+    {
+        if (IsLowLODGridBlade(globalGridID) == 1)
+            return 1;
+
+        // 其余75%草叶随距离通过稳定Hash逐渐减少
+        return hash > 1 - distanceSmoothStep ? 1 : 0;
+    }
+
+    // Low LOD继续使用原有的远距离数量过渡
     distanceSmoothStep = (distanceSmoothStep * (1 - _DistanceCullMinimumGrassAmount)) + _DistanceCullMinimumGrassAmount;
     return hash > 1 - distanceSmoothStep ? 1 : 0;
 }
@@ -141,26 +180,46 @@ uint FrustumCull(float3 worldPos)
 [numthreads(8, 8, 1)]
 void Main(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x < _Resolution && id.y < _Resolution)
+    if (id.x < _ResolutionX && id.y < _ResolutionY)
     {
-        float3 position = float3(id.x, 0, id.y) * _GrassSpacing;    // 局部坐标
-        float2 hash = HashFloat2(id.xy);                            // 每株草一个随机数
-        float2 jitter = ((hash * 2) - 1) * _JitterStrength;         // 把随机数变成偏移量
-        position.xz += jitter;                                      // 给x,z加偏移
+        // 当前草叶在地形空间中的未偏移位置
+        float2 localGridPosition = (_TilePosition.xz - _TerrainPosition.xz) + float2(id.x, id.y) * _GrassSpacing;
+
+        // 将位置转换成稳定的全局草地网格编号
+        float2 globalGridID = round(localGridPosition / max(_BaseGrassSpacing, 0.0001));
+
+        // 使用全局网格编号生成随机值，避免Tile切换后随机值变化
+        float2 hash = HashFloat2(globalGridID);
+
+        // 当前草叶的地形局部位置
+        float3 position = float3(localGridPosition.x, 0, localGridPosition.y);
+
+        // 添加稳定的随机偏移
+        float2 jitter = ((hash * 2) - 1) * _JitterStrength;
+        position.xz += jitter;
         
         // 采样簇分布图
         float2 clumpUV = position.xz * float2(_ClumpScale, _ClumpScale);
-        float3 clumpData = ClumpTex.SampleLevel(samplerClumpTex, clumpUV, 0).xyz;
+
+        // 保存当前所在的纹理平铺编号
+        float2 clumpTile = floor(clumpUV);
+
+        // 转换为当前纹理块内部的0~1 UV
+        float2 clumpLocalUV = frac(clumpUV);
+
+        // 使用局部UV采样Voronoi纹理
+        float3 clumpData = ClumpTex.SampleLevel(samplerClumpTex, clumpLocalUV, 0).xyz;
         
         // 根据采样的簇分布图数据获取簇参数
         float clumpParamsIndex = clumpData.x;
+        clumpParamsIndex = clamp(clumpParamsIndex, 0, _NumClumpParameters - 1);       // 保护
         ClumpParameters bladeParameters = _ClumpParameters[int(clumpParamsIndex)];    // 查该簇参数
         
         // 根据簇参数拉向簇中心
         float2 clumpCentre = (clumpData.yz + floor(clumpUV)) / float2(_ClumpScale, _ClumpScale);
         position.xz = lerp(position.xz, clumpCentre, bladeParameters.pullToCentre);
         position.xz += _TerrainPosition.xz;
-        
+         
         // 地形超出剔除
         float2 normalizedPos = (position.xz - _TerrainPosition.xz) / _HeightMapScale;
         if (normalizedPos.x < 0 || normalizedPos.x > 1 || normalizedPos.y < 0 || normalizedPos.y > 1)
@@ -178,10 +237,33 @@ void Main(uint3 id : SV_DispatchThreadID)
         
         // 计算旋转角
         float2 clumpHash = HashFloat2(clumpCentre);
-        float2 sharedClumpFacing = normalize(tan((clumpHash + float2(0.13, 1.111)) * 2 - 1));                   // 簇的朝向
-        float2 bladeFacing = normalize(HashFloat2(id.xy) * 2 - 1);                                              // 单独草叶朝向
-        bladeFacing = normalize(lerp(bladeFacing, sharedClumpFacing, bladeParameters.pointInSameDirection));    // lerp混合 pointInSameDirection越大 朝向约统一
-        float combinedFacingAngle = atan2(bladeFacing.y, bladeFacing.x);                                        // 把2D方向转成绕Y的旋转角
+
+        // 整个草簇共享的朝向角度
+        float sharedClumpFacingAngle =
+        frac(clumpHash.x + clumpHash.y * 0.61803398875) * 2 * 3.14159 - 3.14159;
+
+        // 单株草叶的随机朝向角度
+        float2 individualBladeHash = hash;
+        float individualFacingAngle =
+        frac(individualBladeHash.x + individualBladeHash.y * 0.61803398875) * 2 * 3.14159 - 3.14159;
+
+        // 计算从单株朝向到草簇朝向的最短角度差
+        float facingAngleDifference = atan2(
+        sin(sharedClumpFacingAngle - individualFacingAngle),
+        cos(sharedClumpFacingAngle - individualFacingAngle)
+        );
+
+        // 根据PointInSameDirection在角度上进行插值
+        float combinedFacingAngle =
+        individualFacingAngle +
+        facingAngleDifference *
+        saturate(bladeParameters.pointInSameDirection);
+
+        // 将最终角度重新转换为方向向量
+        float2 bladeFacing = float2(
+        cos(combinedFacingAngle),
+        sin(combinedFacingAngle)
+    );
 
         // 风计算
         float2 worldUV = position.xz;                                                                           // 草的世界XZ位置
@@ -202,12 +284,11 @@ void Main(uint3 id : SV_DispatchThreadID)
         // 存储
         blade.rotAngle = combinedFacingAngle;
         
-        //  计算随机属性
-        blade.hash = Rand(id.xyx);
-        blade.height = bladeParameters.baseHeight + Remap(Rand(id.xxy)) * bladeParameters.heightRandom;                     // 高度随机
-        blade.width = bladeParameters.baseWidth + Remap(Rand(id.yxx)) * bladeParameters.widthRandom;                        // 宽度随机
-        blade.tilt = bladeParameters.baseTilt + Remap(Rand(id.xyx * float3(1.12, 3.3, 17.6))) * bladeParameters.tiltRandom; // 垂直高度随机
-        blade.bend = bladeParameters.baseBend + Remap(Rand(id.xyy * float3(12.32, 0.23, 3.39))) * bladeParameters.bendRandom;
+        blade.hash = Rand(globalGridID.xyx);
+        blade.height =bladeParameters.baseHeight + Remap(Rand(globalGridID.xxy)) * bladeParameters.heightRandom;
+        blade.width = bladeParameters.baseWidth + Remap(Rand(globalGridID.yxx)) * bladeParameters.widthRandom;
+        blade.tilt = bladeParameters.baseTilt + Remap(Rand(globalGridID.xyx * float3(1.12, 3.3, 17.6))) * bladeParameters.tiltRandom;
+        blade.bend = bladeParameters.baseBend + Remap(Rand(globalGridID.xyy * float3(12.32, 0.23, 3.39))) * bladeParameters.bendRandom;
         
      
         // 采样邻近点高度差, 让草贴合地形
@@ -226,7 +307,7 @@ void Main(uint3 id : SV_DispatchThreadID)
         blade.windForce = localWind * _LocalWindStrength;                           // 风力影响
         
         // 视锥与距离剔除
-        uint distanceCull = DistanceCull(position, hash.x);
+        uint distanceCull = DistanceCull(position, hash.x, globalGridID);
         uint frustumCull = FrustumCull(position);
 
         if (distanceCull == 1 && frustumCull == 1)

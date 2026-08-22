@@ -1,0 +1,76 @@
+﻿#pragma kernel Decay
+#pragma kernel ShiftAndRemap
+#pragma kernel WriteTrail
+
+// ==================== 纹理资源 ====================
+// 可读可写（用于按坐标读写）
+RWTexture2D<float4> _ReadRT; // 上一帧结果（只用于按坐标读）
+RWTexture2D<float4> _WriteRT; // 本帧结果（写入）
+
+// 只读 + 可采样（用于双线性插值采样）
+Texture2D _ReadRT_Sampler; // 供 ShiftAndRemap 采样用
+SamplerState sampler_linear_clamp; // 双线性 + Clamp 采样器
+
+// ==================== 世界映射（对应 C#）====================
+float2 _WorldCenter;
+float2 _WorldSize;
+float2 _WorldShift;
+float _TextureResolution;
+
+// ==================== 衰减（对应 C#）====================
+float _DecaySpeed;
+float _DeltaTime;
+
+// ==================== Interactor 数据（对应 C#）====================
+StructuredBuffer<float4> _Interactors;
+float _InteractorCount;
+
+// ==================== ① Decay：衰减上一帧 ====================
+[numthreads(8, 8, 1)]
+void Decay(uint3 id : SV_DispatchThreadID)
+{
+    float4 value = _ReadRT[id.xy];
+    value.rgb *= exp(-_DecaySpeed * _DeltaTime);
+    _WriteRT[id.xy] = value;
+}
+
+// ==================== ② ShiftAndRemap：平移并重映射 ====================
+[numthreads(8, 8, 1)]
+void ShiftAndRemap(uint3 id : SV_DispatchThreadID)
+{
+    float2 texel = float2(id.xy) / _TextureResolution;
+    float2 shiftedUV = texel + _WorldShift / _WorldSize;
+    shiftedUV = frac(shiftedUV);
+
+    // 用可采样的只读纹理做双线性采样
+    float4 value = _ReadRT_Sampler.SampleLevel(sampler_linear_clamp, shiftedUV, 0);
+    _WriteRT[id.xy] = value;
+}
+
+// ==================== ③ WriteTrail：写入本帧轨迹 ====================
+[numthreads(8, 8, 1)]
+void WriteTrail(uint3 id : SV_DispatchThreadID)
+{
+    float2 uv = (float2(id.xy) + 0.5f) / _TextureResolution;
+    float4 value = _ReadRT[id.xy];
+
+    float2 worldPos = (uv - 0.5f) * _WorldSize + _WorldCenter;
+
+    for (uint i = 0; i < _InteractorCount; i++)
+    {
+        float3 iPos = _Interactors[i * 2].xyz;
+        float radius = _Interactors[i * 2].w;
+        float strength = _Interactors[i * 2 + 1].x;
+        float bend = _Interactors[i * 2 + 1].y;
+
+        float dist = length(worldPos - iPos.xz);
+        float influence = smoothstep(radius, 0.0, dist);
+
+        float2 dir = normalize(worldPos - iPos.xz);
+
+        value.xz = lerp(value.xz, dir * influence * bend, influence);
+        value.y = max(value.y, influence * strength);
+    }
+
+    _WriteRT[id.xy] = value;
+}

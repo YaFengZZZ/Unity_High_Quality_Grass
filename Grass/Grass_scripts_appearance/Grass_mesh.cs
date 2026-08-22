@@ -97,5 +97,64 @@ namespace GrassSystem
             //返回mesh
             return mesh;
         }
+
+        // 创建低面数LOD草叶网格
+        public static Mesh CreateLowLODMesh()
+        {
+            Mesh mesh = new Mesh();
+
+            // 低面数草叶：7个顶点
+            mesh.vertices = new Vector3[]
+            {
+            new Vector3(0.000000f, 0.00000f, -0.03444f),  // 草根右侧(G=1)
+            new Vector3(0.000000f, 0.00000f,  0.03444f),  // 草根左侧(G=0)
+            new Vector3(0.000000f, 0.27249f, -0.03193f),  // 草叶中下右侧(G=1)
+            new Vector3(0.000000f, 0.27249f,  0.03193f),  // 草叶中下左侧(G=0)
+            new Vector3(0.000000f, 0.47325f, -0.02620f),  // 草叶中上右侧(G=1)
+            new Vector3(0.000000f, 0.47325f,  0.02620f),  // 草叶中上左侧(G=0)
+            new Vector3(0.000000f, 0.70819f,  0.00000f)   // 草尖
+            };
+
+            // 5个三角形，共15个索引
+            mesh.triangles = new int[]
+            {
+            3, 0, 1,       // 草根到中下
+            3, 2, 0,
+            5, 2, 3,       // 中下到中上
+            5, 4, 2,
+            5, 6, 4        // 中上到草尖
+            };
+
+            // R通道表示贝塞尔曲线参数t
+            // G通道表示草叶左右两侧
+            mesh.colors = new Color[]
+            {
+            new Color(0.000000f, 1.000000f, 0.000000f, 1.000000f),
+            new Color(0.000000f, 0.000000f, 0.000000f, 1.000000f),
+            new Color(0.286275f, 1.000000f, 0.000000f, 1.000000f),
+            new Color(0.286275f, 0.000000f, 0.000000f, 1.000000f),
+            new Color(0.572549f, 1.000000f, 0.000000f, 1.000000f),
+            new Color(0.572549f, 0.000000f, 0.000000f, 1.000000f),
+            new Color(1.000000f, 0.498039f, 0.000000f, 1.000000f)
+            };
+
+            // 草叶贴图UV
+            mesh.uv = new Vector2[]
+            {
+            new Vector2(0.550490f, 0.000000f),
+            new Vector2(0.450038f, 0.000000f),
+            new Vector2(0.546832f, 0.384773f),
+            new Vector2(0.453695f, 0.384773f),
+            new Vector2(0.538472f, 0.668258f),
+            new Vector2(0.462055f, 0.668258f),
+            new Vector2(0.500264f, 1.000000f)
+            };
+
+            mesh.RecalculateBounds();
+            mesh.RecalculateNormals();
+            mesh.RecalculateTangents();
+
+            return mesh;
+        }
     }
 }

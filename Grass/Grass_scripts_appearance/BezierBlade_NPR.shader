@@ -1,4 +1,4 @@
-﻿Shader "Addition/Grass/Grass_scripts/BezierBlade_PBR"
+﻿Shader "Addition/Grass/Grass_scripts_appearance/BezierBlade_NBR"
 {
     Properties
     {
@@ -12,16 +12,24 @@
         _p2Offset            ("p2Offset"    , Float)                     = 0.3
 
         [Header(Shading)]
-        _TopColor           ("Top Color"   , Color)                     = (.25, .5, .5, 1)
-        _BottomColor        ("Bottom Color", Color)                     = (.25, .5, .5, 1)
-        _BaseColTex         ("BaseColTex  ", 2D)                        = "white" {}         // 草叶颜色贴图
-        _SmoothTex          ("_SmoothTex"  , 2D)                        = "white" {}         // 草叶光滑度贴图
+        _TopColor           ("顶部颜色"   , Color)           = (.25, .5, .5, 1)
+        _BottomColor        ("底部颜色", Color)              = (.25, .5, .5, 1)
+        _MidCol             ("中间色", Color)                = (0.8, 0.6, 0.6, 1)
+        _DarkCol            ("阴影颜色", Color)              = (0.4, 0.3, 0.4, 1)
+        _Step1              ("分界1", Range(0, 1))           = 0.6
+        _Step2              ("分界2", Range(0, 1))           = 0.3
+        _Feather            ("阴影硬度", Range(0.001, 0.5))  = 0.02
+        _SpecularPow        ("高光次幂", Range(1, 256))      = 32
+        _SpecFeather        ("高光硬度", Range(0.001, 1.0))  = 0.01
+        _SpecularInt        ("高光强度", Range(0, 1))        = 0.5
 
         [Header(Wind Animation)]
         _WaveAmplitude      ("Wave Amplitude", Float) = 1                            // 摆动幅度
         _WaveSpeed          ("Wave Speed", Float) = 1                                // 摆动速度
         _SinOffsetRange     ("Phase Variation", Range(0, 10)) = 0.3                  // 相位差异
         _PushTipForward     ("Push Tip Forward", Range(0, 2)) = 0                    // 草尖前压量
+
+        
     }
     SubShader
     {
@@ -34,10 +42,22 @@
 
         Pass
         {
-            Name "GrassBlade_PBR"
+            Name "GrassBlade_NPR"
             Tags { "LightMode" = "UniversalForward" }
 
             Cull Off
+
+            // 不参与深度描边
+            Stencil
+            {
+                Ref 64
+                ReadMask 64
+                WriteMask 64
+                Comp Always
+                Pass Replace
+                Fail Keep
+                ZFail Keep
+            }
          
             HLSLPROGRAM
             #pragma target 4.5
@@ -64,20 +84,22 @@
             float _p1Offset;
             float _p2Offset;
             // Shading
-            float4 _TopColor;
-            float4 _BottomColor;
+            half3 _TopColor;
+            half3 _BottomColor;
+            half3 _MidCol;
+            half3 _DarkCol;
+            half _Step1;
+            half _Step2;
+            half _Feather;
+            half _SpecularPow;
+            half _SpecularInt;
+            half _SpecFeather;
             // 草叶
             float _WaveAmplitude;
             float _WaveSpeed;
             float _SinOffsetRange;
             float _PushTipForward;
             CBUFFER_END
-
-            // 贴图采样
-            TEXTURE2D(_BaseColTex);
-            SAMPLER(sampler_BaseColTex);
-            TEXTURE2D(_SmoothTex);
-            SAMPLER(sampler_SmoothTex);
 
             // 定义草叶结构体
             struct GrassBlade
@@ -195,7 +217,6 @@
                 );
             }
 
-
             // 顶点着色器
             VertexOutput vert (VertexInput v)
             {
@@ -269,7 +290,7 @@
                 o.positionCS  = TransformWorldToHClip(worldPos);
                 o.normal = normalize(normal);
                 o.curvenormal = normalize(curvenormal);
-                o.uv0		  = uv0;
+                o.uv0         = uv0;
                 o.t           = t;
 
                 return o;
@@ -280,32 +301,38 @@
             {
                 // 灯光信息
                 Light mainLight = GetMainLight(TransformWorldToShadowCoord(i.positionWS));
-                //Light mainLight = GetMainLight();
-                // 采样贴图
-                half3 baseCol = SAMPLE_TEXTURE2D(_BaseColTex, sampler_BaseColTex, i.uv0).rgb;
-                half smoothness = (1 - SAMPLE_TEXTURE2D(_SmoothTex, sampler_SmoothTex, i.uv0).r) * 0.2;                             // 取光滑度贴图红通道，1 - r 反转，* 0.2 压低,草几乎不反光。
-                
+
                 // 向量准备
                 float3 nDir = isFrontFace ? normalize(i.curvenormal) : -reflect(-normalize(i.curvenormal), normalize(i.normal));    // 计算法线
-                float3 vDir = normalize(GetCameraPositionWS() - i.positionWS);
-                float  nDotl = saturate(dot(nDir, mainLight.direction));
+                float3 vDirWS = normalize(GetCameraPositionWS() - i.positionWS);                                                    // 视线方向
+                float3 lDirWS = normalize(mainLight.direction);                                                                     // 主光源方向
+                float3 rDir = reflect(-lDirWS, nDir);                                                                               // 光反射方向
 
-                // 计算颜色
-                half3 grassCol = lerp(_BottomColor, _TopColor, i.t) * baseCol;
+                // 准备中间量
+                float nDotL = dot(nDir, lDirWS);
+                float vDotr = max(dot(vDirWS, rDir), 0.0);
+                float vdotn = max(dot(nDir, vDirWS), 0.0);
 
-                // 获取环境光
-                half3 GI = SampleSH(nDir);
+                // 光照计算
+                float halfLambert = (nDotL * 0.5) + 0.5;                                                                           // 半兰伯特
+                float directlight = halfLambert * mainLight.shadowAttenuation * mainLight.distanceAttenuation;                     // 直接光照
+                half maskLight = smoothstep(_Step1 - _Feather, _Step1 + _Feather, directlight);                                    // 亮部遮罩
+                half maskMid = smoothstep(_Step2 - _Feather, _Step2 + _Feather, directlight);                                      // 过渡遮罩
+                maskLight *= mainLight.shadowAttenuation;                                                                          // 亮部受阴影调制
+                maskMid *= mainLight.shadowAttenuation;                                                                            // 过渡受阴影调制
+                half3 rampColor = _DarkCol;                                                                                        // 暗部颜色
+                rampColor = lerp(rampColor, _MidCol, maskMid);                                                                     // 过渡颜色
+                rampColor = lerp(rampColor, lerp(_BottomColor, _TopColor, i.t), maskLight);                                        // 亮部颜色
+                rampColor *= mainLight.color;                                                                                      // 主光颜色
 
-                // PBR计算
-                BRDFData brdfData;
-                half alpha = 1.0;
-                InitializeBRDFData(grassCol, 0.0, half3(1,1,1), smoothness, alpha, brdfData);
-                float3 directBRDF = DirectBRDF(brdfData, nDir, mainLight.direction, vDir) * mainLight.color;
+                // 高光计算
+                half specRamp = pow(vDotr, _SpecularPow);
+                half specMask = smoothstep(0.0, _SpecFeather, specRamp);                                                           // 高光硬度
+                half3 specularlight = specMask * mainLight.color * _SpecularInt;
 
                 // 光照组合
-                half3 FinalRGB = GI * brdfData.diffuse + directBRDF * (mainLight.shadowAttenuation * mainLight.distanceAttenuation) * ((nDotl + 1) / 2) ;
+                half3 FinalRGB = (rampColor + specularlight);
                 return half4(FinalRGB, 1.0);
-                //return half4(mainLight.direction * 0.5 + 0.5, 1.0);
             }
             ENDHLSL
         }

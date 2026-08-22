@@ -34,7 +34,10 @@ Material:
     m_Ints: []
     m_Floats:
     - _BladeWidth: 0.1
-    - _CurvedNormalAmount: 3.11
+    - _CurvedNormalAmount: 2
+    - _DistanceColorEnd: 70
+    - _DistanceColorStart: 15
+    - _DistanceColorStrength: 0.4
     - _Height: 1.2
     - _PushTipForward: 0.2
     - _SinOffsetRange: 0.2
@@ -45,6 +48,7 @@ Material:
     - _p1Offset: 0.44
     - _p2Offset: 0.23
     m_Colors:
-    - _BottomColor: {r: 0.34901962, g: 0.29820865, b: 0.20392157, a: 1}
-    - _TopColor: {r: 0.7109022, g: 0.80784315, b: 0.6156863, a: 1}
+    - _BottomColor: {r: 0.48247975, g: 0.4311436, b: 0.23083596, a: 1}
+    - _DistanceColor: {r: 0.31097195, g: 0.5256064, b: 0.40812302, a: 1}
+    - _TopColor: {r: 0.80095243, g: 0.9191374, b: 0.6874949, a: 1}
   m_BuildTextureStacks: []

@@ -2,55 +2,63 @@
 #pragma kernel ShiftAndRemap
 #pragma kernel WriteTrail
 
-// ==================== 纹理资源 ====================
-// 可读可写（用于按坐标读写）
-RWTexture2D<float4> _ReadRT; // 上一帧结果（只用于按坐标读）
-RWTexture2D<float4> _WriteRT; // 本帧结果（写入）
 
-// 只读 + 可采样（用于双线性插值采样）
-Texture2D _ReadRT_Sampler; // 供 ShiftAndRemap 采样用
-SamplerState sampler_linear_clamp; // 双线性 + Clamp 采样器
+RWTexture2D<float4> _ReadRT;        // 上一帧结果（读取）
+RWTexture2D<float4> _WriteRT;       // 本帧结果（写入）
 
-// ==================== 世界映射（对应 C#）====================
+Texture2D _ReadRT_Sampler;          // 供 ShiftAndRemap 采样用
+SamplerState sampler_linear_clamp;  // 双线性 + Clamp 采样器
+
+// 世界映射
 float2 _WorldCenter;
 float2 _WorldSize;
 float2 _WorldShift;
-float _TextureResolution;
+uint _TextureResolution;
 
-// ==================== 衰减（对应 C#）====================
+// 衰减
 float _DecaySpeed;
 float _DeltaTime;
 
-// ==================== Interactor 数据（对应 C#）====================
-StructuredBuffer<float4> _Interactors;
-float _InteractorCount;
+//Interactor 数据
+struct GrassInteractorData
+{
+    float4 positionRadius;
+    float4 parameters;
+};
+StructuredBuffer<GrassInteractorData> _Interactors;
+uint _InteractorCount;
 
-// ==================== ① Decay：衰减上一帧 ====================
+// 衰减上一帧
 [numthreads(8, 8, 1)]
 void Decay(uint3 id : SV_DispatchThreadID)
 {
+    if (id.x >= _TextureResolution || id.y >= _TextureResolution) return;
     float4 value = _ReadRT[id.xy];
-    value.rgb *= exp(-_DecaySpeed * _DeltaTime);
+    value.ba *= exp(-_DecaySpeed * _DeltaTime);
     _WriteRT[id.xy] = value;
 }
 
-// ==================== ② ShiftAndRemap：平移并重映射 ====================
+// 平移重映射
 [numthreads(8, 8, 1)]
 void ShiftAndRemap(uint3 id : SV_DispatchThreadID)
 {
-    float2 texel = float2(id.xy) / _TextureResolution;
+    if (id.x >= _TextureResolution || id.y >= _TextureResolution) return;
+    float2 texel = (float2(id.xy) + 0.5f) / _TextureResolution;
     float2 shiftedUV = texel + _WorldShift / _WorldSize;
-    shiftedUV = frac(shiftedUV);
 
-    // 用可采样的只读纹理做双线性采样
-    float4 value = _ReadRT_Sampler.SampleLevel(sampler_linear_clamp, shiftedUV, 0);
+    float4 value = float4(0.5f, 0.5f, 0, 0);
+    if (all(shiftedUV >= 0) && all(shiftedUV <= 1))
+    {
+        value = _ReadRT_Sampler.SampleLevel(sampler_linear_clamp, shiftedUV, 0);
+    }
     _WriteRT[id.xy] = value;
 }
 
-// ==================== ③ WriteTrail：写入本帧轨迹 ====================
+// 写入本帧轨迹
 [numthreads(8, 8, 1)]
 void WriteTrail(uint3 id : SV_DispatchThreadID)
 {
+    if (id.x >= _TextureResolution || id.y >= _TextureResolution) return;
     float2 uv = (float2(id.xy) + 0.5f) / _TextureResolution;
     float4 value = _ReadRT[id.xy];
 
@@ -58,18 +66,20 @@ void WriteTrail(uint3 id : SV_DispatchThreadID)
 
     for (uint i = 0; i < _InteractorCount; i++)
     {
-        float3 iPos = _Interactors[i * 2].xyz;
-        float radius = _Interactors[i * 2].w;
-        float strength = _Interactors[i * 2 + 1].x;
-        float bend = _Interactors[i * 2 + 1].y;
+        float3 iPos = _Interactors[i].positionRadius.xyz;
+        float radius = max(_Interactors[i].positionRadius.w, 0.0001f);
+        float strength = _Interactors[i].parameters.x;
+        float bend = _Interactors[i].parameters.y;
 
-        float dist = length(worldPos - iPos.xz);
-        float influence = smoothstep(radius, 0.0, dist);
+        float2 delta = worldPos - iPos.xz;
+        float dist = length(delta);
+        float influence = 1.0f - smoothstep(0.0f, radius, dist);
 
-        float2 dir = normalize(worldPos - iPos.xz);
+        float2 dir = delta / max(dist, 0.0001f);
 
-        value.xz = lerp(value.xz, dir * influence * bend, influence);
-        value.y = max(value.y, influence * strength);
+        value.rg = lerp(value.rg, dir * 0.5 + 0.5, influence);
+        value.b = max(value.b, influence * strength);
+        value.a = max(value.a, influence * bend);
     }
 
     _WriteRT[id.xy] = value;

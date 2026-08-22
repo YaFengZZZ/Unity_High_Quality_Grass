@@ -18,8 +18,9 @@ public class GrassInteractor : MonoBehaviour
 
     void Start()
     {
-        
+        EnsureRegistered();
     }
+
 
     private void LateUpdate()
     {
@@ -28,6 +29,8 @@ public class GrassInteractor : MonoBehaviour
 
     private void OnEnable()
     {
+        previousPosition = transform.position;
+        currentPosition = transform.position;
         RegistDateToManager();
     }
 
@@ -60,6 +63,12 @@ public class GrassInteractor : MonoBehaviour
         // 记录位置
         previousPosition = currentPosition;
         currentPosition = transform.position;
+    }
+
+    private void EnsureRegistered()
+    {
+        if (GrassInteractionManager.Instance != null)
+            GrassInteractionManager.Instance.RegisterInteractor(this);
     }
 
 }

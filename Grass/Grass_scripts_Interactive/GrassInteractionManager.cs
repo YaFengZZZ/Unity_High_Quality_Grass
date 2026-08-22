@@ -1,10 +1,19 @@
 ﻿using System.Collections;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using UnityEngine;
 
 public class GrassInteractionManager : MonoBehaviour
 {
     public static GrassInteractionManager Instance { get; private set; }
+    private const int MaxInteractors = 64;
+
+    [StructLayout(LayoutKind.Sequential)]                        // 顺序布局
+    private struct GrassInteractorData
+    {
+        public Vector4 positionRadius;                           // 位置 xyz，互动半径 w
+        public Vector4 parameters;                               // 强度 x，倒伏 y，速度 xz
+    }
 
     [Header("Interaction")]
     [SerializeField] private ComputeShader grassInteractionCS;    // 互动 ComputeShader
@@ -17,15 +26,20 @@ public class GrassInteractionManager : MonoBehaviour
     public Vector2 worldSize = new Vector2(40f, 40f);             // 草场世界尺寸
     public Vector2 worldCenter = Vector2.zero;                    // 草场中心
 
+    [Header("Follow")]
+    public Transform followTarget;                                // 互动要跟随的角色（角色或相机）
+
     [Header("Attenuation")]
     public float decaySpeed = 2f;                                 // 草叶恢复速度
 
     // 运行时状态
-    private RenderTexture[] interactionRTs;                      // 两张 Ping-Pong 互动纹理
-    private int currentRTIndex = 0;                              // 当前最新结果在哪张
-
+    private RenderTexture[] interactionRTs;                       // 两张 Ping-Pong 互动纹理
+    private int currentRTIndex = 0;                               // 当前最新结果在哪张
+     
     private readonly List<GrassInteractor> interactors = new List<GrassInteractor>();
     private ComputeBuffer interactorBuffer;                      // Buffer
+    private GrassInteractorData[] interactorData;
+    private int activeInteractorCount;
 
     // kernel 的索引
     private int decayKernel;
@@ -34,7 +48,7 @@ public class GrassInteractionManager : MonoBehaviour
 
     // 轨迹平移重映射用
     private Vector3 lastManagerPosition;
-    private Vector3 worldShift;
+    private Vector2 worldShift;
 
     // 时间增量
     private float deltaTime;
@@ -46,22 +60,13 @@ public class GrassInteractionManager : MonoBehaviour
 
     private void Awake()
     {
-        if (Instance != null && Instance != this)
-        {
-            Destroy(gameObject);
-            return;
-        }
-        Instance = this;
-
-        CreateInteractionRTs();       // 自己调：建两张纹理
-        CreateInteractorBuffer();     // 自己调：建 Buffer
-        CacheKernels();               // ← 修正①：改成你实际定义的方法名
-        lastManagerPosition = transform.position;
+        Initialize();
     }
 
     void Update()
     {
         deltaTime = Time.deltaTime;
+        UpdateFollowCenter();
         ComputeWorldShift();
         UpdateInteractorBuffer();
         RunInteractionCompute();
@@ -70,7 +75,23 @@ public class GrassInteractionManager : MonoBehaviour
 
     private void OnDestroy()
     {
-        ReleaseResources();           // ← 修正②：调用你已定义的释放函数
+        ReleaseResources();           // 释放
+    }
+
+    // 初始化
+    private void Initialize() 
+    {
+        if (Instance != null && Instance != this)   // 多余销毁
+        {
+            Destroy(gameObject);
+            return;
+        }
+        Instance = this;
+
+        CreateInteractionRTs();       // 建 RT
+        CreateInteractorBuffer();     // 建 Buffer
+        CacheKernels();               // 建 Kernels
+        lastManagerPosition = followTarget != null ? followTarget.position : transform.position;
     }
 
     // 创建RT
@@ -83,7 +104,7 @@ public class GrassInteractionManager : MonoBehaviour
         }
     }
 
-    // 循环记录RT
+    // 创建一张RT
     private void CreateInteractionRT(int index)
     {
         interactionRTs[index] = new RenderTexture(textureResolution, textureResolution, 0, RenderTextureFormat.ARGBFloat)
@@ -98,7 +119,7 @@ public class GrassInteractionManager : MonoBehaviour
         InitializeRT(interactionRTs[index]);
     }
 
-    // 初始化
+    // 初始化RT
     private void InitializeRT(RenderTexture rt)
     {
         if (interactionInitTexture == null)
@@ -112,16 +133,16 @@ public class GrassInteractionManager : MonoBehaviour
     {
         RenderTexture prev = RenderTexture.active;
         RenderTexture.active = rt;
-        GL.Clear(true, true, Color.black);
+        GL.Clear(true, true, new Color(0.5f, 0.5f, 0f, 0f));
         RenderTexture.active = prev;
     }
 
     // 创建Buffer
     private void CreateInteractorBuffer()
     {
-        // 每个 Interactor 占用 8 个 float：
-        // posX, posY, posZ, radius, strength, bendAmount, velocityX, velocityZ
-        interactorBuffer = new ComputeBuffer(64, sizeof(float) * 8, ComputeBufferType.Default);
+        // 每个 Interactor = 2 个 float4（32字节），与 Shader 的 GrassInteractorData 结构体一致
+        interactorData = new GrassInteractorData[MaxInteractors];
+        interactorBuffer = new ComputeBuffer(MaxInteractors, sizeof(float) * 8, ComputeBufferType.Default);
     }
 
     // 缓存 Kernel 索引
@@ -132,48 +153,51 @@ public class GrassInteractionManager : MonoBehaviour
         writeKernel = grassInteractionCS.FindKernel("WriteTrail");
     }
 
-    // 记录初始位置
-    private void SaveLastManagerPosition()
+    // 互动跟随角色
+    private void UpdateFollowCenter()
     {
-        lastManagerPosition = transform.position;
+        if (followTarget != null)
+            worldCenter = new Vector2(followTarget.position.x, followTarget.position.z);
     }
 
     // 计算位移
     private void ComputeWorldShift()
     {
-        worldShift = transform.position - lastManagerPosition;
-        lastManagerPosition = transform.position;
+        if (followTarget != null)
+        {
+            Vector3 followPos = followTarget.position;
+            Vector3 positionOffset = followPos - lastManagerPosition;
+            worldShift = new Vector2(positionOffset.x, positionOffset.z);
+            lastManagerPosition = followPos;
+        }
+        else
+        {
+            Vector3 positionOffset = transform.position - lastManagerPosition;
+            worldShift = new Vector2(positionOffset.x, positionOffset.z);
+            lastManagerPosition = transform.position;
+        }
     }
 
     // 上传数据到 Buffer
     private void UpdateInteractorBuffer()
     {
-        float[] data = new float[64 * 8];
-        int count = Mathf.Min(interactors.Count, 64);
-
-        for (int i = 0; i < count; i++)
+        activeInteractorCount = 0;
+        for (int i = 0; i < interactors.Count && activeInteractorCount < MaxInteractors; i++)
         {
-            PackInteractorData(data, i, interactors[i]);
+            if (interactors[i] == null) continue;
+            PackInteractorData(interactorData, activeInteractorCount, interactors[i]);
+            activeInteractorCount++;
         }
-
-        interactorBuffer.SetData(data);
+        interactorBuffer.SetData(interactorData);
     }
 
     // 打包
-    private void PackInteractorData(float[] data, int index, GrassInteractor inter)
+    private void PackInteractorData(GrassInteractorData[] data, int index, GrassInteractor inter)
     {
-        if (inter == null) return;
-
         var p = inter.currentPosition;
         var v = inter.Velocity;
-        data[index * 8 + 0] = p.x;
-        data[index * 8 + 1] = p.y;
-        data[index * 8 + 2] = p.z;
-        data[index * 8 + 3] = inter.radius;
-        data[index * 8 + 4] = inter.strength;
-        data[index * 8 + 5] = inter.bendAmount;
-        data[index * 8 + 6] = v.x;
-        data[index * 8 + 7] = v.z;
+        data[index].positionRadius = new Vector4(p.x, p.y, p.z, inter.radius);
+        data[index].parameters = new Vector4(inter.strength, inter.bendAmount, v.x, v.z);
     }
 
     // Ping-Pong
@@ -185,14 +209,12 @@ public class GrassInteractionManager : MonoBehaviour
         RenderTexture readRT = interactionRTs[readIndex];
         RenderTexture writeRT = interactionRTs[writeIndex];
 
-        UpdateInteractorBuffer();
-
         int threadGroupsX = Mathf.CeilToInt(textureResolution / 8f);
         int threadGroupsY = Mathf.CeilToInt(textureResolution / 8f);
 
         DispatchDecay(readRT, writeRT, threadGroupsX, threadGroupsY);
-        DispatchShiftAndRemap(readRT, writeRT, threadGroupsX, threadGroupsY);
-        DispatchWriteTrail(writeRT, threadGroupsX, threadGroupsY);
+        DispatchShiftAndRemap(writeRT, readRT, threadGroupsX, threadGroupsY);
+        DispatchWriteTrail(readRT, writeRT, threadGroupsX, threadGroupsY);
 
         currentRTIndex = writeIndex;
     }
@@ -204,31 +226,31 @@ public class GrassInteractionManager : MonoBehaviour
         grassInteractionCS.SetTexture(decayKernel, "_WriteRT", writeRT);
         grassInteractionCS.SetFloat("_DecaySpeed", decaySpeed);
         grassInteractionCS.SetFloat("_DeltaTime", deltaTime);   // 若有需要可补上
+        grassInteractionCS.SetInt("_TextureResolution", textureResolution);
         grassInteractionCS.Dispatch(decayKernel, tx, ty, 1);
     }
 
     // kernel 平移重映射
     private void DispatchShiftAndRemap(RenderTexture readRT, RenderTexture writeRT, int tx, int ty)
     {
-        grassInteractionCS.SetTexture(shiftKernel, "_ReadRT", readRT);          // 按坐标读（本次没用上，但保留）
         grassInteractionCS.SetTexture(shiftKernel, "_ReadRT_Sampler", readRT);  // ← 新增：供采样
         grassInteractionCS.SetTexture(shiftKernel, "_ReadRT", readRT);
         grassInteractionCS.SetTexture(shiftKernel, "_WriteRT", writeRT);
         grassInteractionCS.SetVector("_WorldCenter", (Vector4)worldCenter);
         grassInteractionCS.SetVector("_WorldSize", (Vector4)worldSize);
         grassInteractionCS.SetVector("_WorldShift", (Vector4)worldShift);
-        grassInteractionCS.SetFloat("_TextureResolution", textureResolution);
+        grassInteractionCS.SetInt("_TextureResolution", textureResolution);
         grassInteractionCS.Dispatch(shiftKernel, tx, ty, 1);
     }
 
     // 写入轨迹 kernel
-    private void DispatchWriteTrail(RenderTexture writeRT, int tx, int ty)
+    private void DispatchWriteTrail(RenderTexture readRT, RenderTexture writeRT, int tx, int ty)
     {
-        grassInteractionCS.SetTexture(writeKernel, "_ReadRT", writeRT);
-        grassInteractionCS.SetTexture(writeKernel, "_WriteRT", writeRT);
+        grassInteractionCS.SetTexture(writeKernel, "_ReadRT", readRT);    // 读平移衰减后的结果
+        grassInteractionCS.SetTexture(writeKernel, "_WriteRT", writeRT); // 写最终结果
         grassInteractionCS.SetBuffer(writeKernel, "_Interactors", interactorBuffer);
-        grassInteractionCS.SetFloat("_InteractorCount", interactors.Count);
-        grassInteractionCS.SetFloat("_TextureResolution", textureResolution);
+        grassInteractionCS.SetInt("_InteractorCount", activeInteractorCount);
+        grassInteractionCS.SetInt("_TextureResolution", textureResolution);
         grassInteractionCS.Dispatch(writeKernel, tx, ty, 1);
     }
 
@@ -239,7 +261,7 @@ public class GrassInteractionManager : MonoBehaviour
         Shader.SetGlobalBuffer("_GrassInteractors", interactorBuffer);
         Shader.SetGlobalVector("_GrassWorldCenter", worldCenter);
         Shader.SetGlobalVector("_GrassWorldSize", worldSize);
-        Shader.SetGlobalInt("_GrassInteractorCount", interactors.Count); 
+        Shader.SetGlobalInt("_GrassInteractorCount", activeInteractorCount); 
 
 
     }

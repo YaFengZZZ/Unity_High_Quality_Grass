@@ -29,6 +29,9 @@
         _DistanceColorEnd     ("Distance Color End", Float)   = 70
         _DistanceColorStrength("Distance Color Strength", Range(0, 1)) = 0.6
 
+        [Header(Interaction)]
+        _InteractionStrength  ("Interaction Strength", Range(0, 2)) = 1.0            // 互动强度系数
+
     }
     SubShader
     {
@@ -95,6 +98,8 @@
             float _DistanceColorStart;
             float _DistanceColorEnd;
             float _DistanceColorStrength;
+            // 互动
+            float _InteractionStrength;
             CBUFFER_END
 
             // 贴图采样
@@ -102,6 +107,19 @@
             SAMPLER(sampler_BaseColTex);
             TEXTURE2D(_SmoothTex);
             SAMPLER(sampler_SmoothTex);
+
+            // 互动系统全局参数
+            TEXTURE2D(_GrassInteractionRT);                  // 互动轨迹纹理
+            SAMPLER(sampler_GrassInteractionRT);             // 采样器
+            float2 _GrassWorldCenter;                        // 草场中心
+            float2 _GrassWorldSize;                          // 草场尺寸
+            struct GrassInteractorData
+            {
+                float4 positionRadius;
+                float4 parameters;
+            };
+            StructuredBuffer<GrassInteractorData> _GrassInteractors;    // 即时 Interactor 数据
+            int _GrassInteractorCount;                                  // 即时 Interactor 数量
 
             // 定义草叶结构体
             struct GrassBlade
@@ -141,6 +159,55 @@
                 float2 uv0         : TEXCOORD3;
                 float  t           : TEXCOORD4;
             };
+
+            // 互动参数获取函数
+            float3 GetGrassInteractionBend(float3 worldPos)
+            {
+                // 采样历史互动轨迹（先判 UV 范围，越界不采样）
+                float4 trail = float4(0, 0, 0, 0);
+                float2 interactionUV = (worldPos.xz - _GrassWorldCenter) / max(_GrassWorldSize, float2(0.0001, 0.0001)) + 0.5;
+
+                if (all(interactionUV >= 0) && all(interactionUV <= 1))
+                {
+                    trail = SAMPLE_TEXTURE2D_LOD(_GrassInteractionRT, sampler_GrassInteractionRT, interactionUV, 0);
+                }
+
+                // 解码 RT：R/G 是方向（存为 -1~1），B 是强度，A 是倒伏程度
+                float2 trailDirection = trail.rg * 2 - 1;     // 解码回 -1~1
+                float2 trailBend = trailDirection * trail.b;  // 方向 × 强度
+                float trailFlatten = trail.a;                 // 倒伏程度
+
+                // 计算当前互动物体的实时排斥（只用 XZ 平面）
+                float2 immediateBend = float2(0, 0);
+                for (int i = 0; i < _GrassInteractorCount; i++)
+                {
+                    float3 interactorPosition = _GrassInteractors[i].positionRadius.xyz;
+                    float radius = max(_GrassInteractors[i].positionRadius.w, 0.0001);
+                    float strength = _GrassInteractors[i].parameters.x;
+                    float bendAmount = _GrassInteractors[i].parameters.y;
+
+                    float2 delta = worldPos.xz - interactorPosition.xz;
+                    float distanceToInteractor = length(delta);
+
+                    if (distanceToInteractor < radius)
+                    {
+                        float2 awayDirection = delta / max(distanceToInteractor, 0.0001);
+                        float falloff = 1 - distanceToInteractor / radius;
+                        immediateBend += awayDirection * falloff * strength * bendAmount;
+                    }
+                }
+
+                // ③ 合并即时互动和历史轨迹，限制总强度
+                float2 totalBend = immediateBend + trailBend;
+                float totalBendLength = length(totalBend);
+                if (totalBendLength > 1)
+                {
+                    totalBend /= totalBendLength;
+                }
+
+                // 返回：XZ 是水平弯曲方向，Y 是倒伏程度（向下）
+                return float3(totalBend.x, saturate(trailFlatten), totalBend.y);
+            }
 
             // 计算Bezier曲线的控制点函数
             float3 GetP0()
@@ -287,6 +354,17 @@
 
                 // 顶点世界位置 = 草的位置 + 叶片局部形状
                 float3 worldPos = blade.position + vertexPos;
+                float originalDistanceToRoot = length(worldPos - blade.position);                              // 记录互动前顶点到草根的长度
+
+                // 互动位移计算
+                float3 interactionBend = GetGrassInteractionBend(blade.position);
+                float bendWeight = t * t;                                                                    // 根部为 0，尖端最大
+                worldPos.xz += interactionBend.xz * blade.height * bendWeight * _InteractionStrength;        // 水平方向弯曲
+                worldPos.y -= interactionBend.y * blade.height * bendWeight * 0.3 * _InteractionStrength;    // 倒伏向下压
+                float3 interactionOffset = worldPos - blade.position;
+                float interactionDistanceToRoot = length(interactionOffset);
+                if (interactionDistanceToRoot > originalDistanceToRoot) worldPos = blade.position + interactionOffset / max(interactionDistanceToRoot, 0.0001) * originalDistanceToRoot; // 限制互动后长度不超过原长度
+
 
                 // 空间转换与传递
                 o.positionWS  = worldPos;
